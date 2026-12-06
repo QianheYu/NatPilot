@@ -21,9 +21,10 @@ import (
 // fakeIGD is a minimal UPnP IGD v2 control point used to exercise the real
 // mapping path without a physical router.
 type fakeIGD struct {
-	mu       sync.Mutex
-	mappings map[string]string // "proto/extport" -> internal client
-	calls    int
+	mu        sync.Mutex
+	mappings  map[string]string // "proto/extport" -> internal client
+	calls     int
+	mutations int // Add*/Delete* only: read-only enumeration must not count
 }
 
 func newFakeIGD() *fakeIGD { return &fakeIGD{mappings: map[string]string{}} }
@@ -83,35 +84,37 @@ func (f *fakeIGD) handler(host string) http.HandlerFunc {
 		switch {
 		case strings.Contains(action, "GetExternalIPAddress"):
 			respond("<NewExternalIPAddress>203.0.113.55</NewExternalIPAddress>")
-		case strings.Contains(action, "AddAnyPortMapping"):
-			ext := extractTag(payload, "NewExternalPort")
-			protoName := extractTag(payload, "NewProtocol")
-			client := extractTag(payload, "NewInternalClient")
+		case strings.Contains(action, "AddAnyPortMapping"), strings.Contains(action, "AddPortMapping"),
+			strings.Contains(action, "DeletePortMapping"):
 			f.mu.Lock()
-			f.mappings[protoName+"/"+ext] = client
+			f.mutations++
 			f.mu.Unlock()
-			respond("<NewReservedPort>" + ext + "</NewReservedPort>")
-		case strings.Contains(action, "AddPortMapping"):
-			ext := extractTag(payload, "NewExternalPort")
-			protoName := extractTag(payload, "NewProtocol")
-			client := extractTag(payload, "NewInternalClient")
-			f.mu.Lock()
-			f.mappings[protoName+"/"+ext] = client
-			f.mu.Unlock()
-			respond("")
-		case strings.Contains(action, "DeletePortMapping"):
-			ext := extractTag(payload, "NewExternalPort")
-			protoName := extractTag(payload, "NewProtocol")
-			f.mu.Lock()
-			key := protoName + "/" + ext
-			_, existed := f.mappings[key]
-			delete(f.mappings, key)
-			f.mu.Unlock()
-			if !existed {
-				soapFault("714", "NoSuchEntryInArray")
+			if strings.Contains(action, "DeletePortMapping") {
+				ext := extractTag(payload, "NewExternalPort")
+				protoName := extractTag(payload, "NewProtocol")
+				f.mu.Lock()
+				key := protoName + "/" + ext
+				_, existed := f.mappings[key]
+				delete(f.mappings, key)
+				f.mu.Unlock()
+				if !existed {
+					soapFault("714", "NoSuchEntryInArray")
+					return
+				}
+				respond("")
 				return
 			}
-			respond("")
+			ext := extractTag(payload, "NewExternalPort")
+			protoName := extractTag(payload, "NewProtocol")
+			client := extractTag(payload, "NewInternalClient")
+			f.mu.Lock()
+			f.mappings[protoName+"/"+ext] = client
+			f.mu.Unlock()
+			if strings.Contains(action, "AddAnyPortMapping") {
+				respond("<NewReservedPort>" + ext + "</NewReservedPort>")
+			} else {
+				respond("")
+			}
 		case strings.Contains(action, "GetGenericPortMappingEntry"):
 			idx := extractTag(payload, "NewPortMappingIndex")
 			if idx != "0" {
@@ -315,9 +318,9 @@ func TestReconcileAgainstFakeIGD(t *testing.T) {
 		t.Errorf("provider = %q", rec.ProviderName)
 	}
 
-	// A second reconcile with no rule change is a no-op (no new gateway calls
-	// beyond the lease check).
-	before := fake.calls
+	// A second reconcile with no rule change is a no-op: read-only enumeration
+	// is allowed, but the mapping must not be re-sent or deleted.
+	before := fake.mutations
 	sum, err = m.Reconcile(context.Background())
 	if err != nil {
 		t.Fatalf("second Reconcile: %v", err)
@@ -325,8 +328,8 @@ func TestReconcileAgainstFakeIGD(t *testing.T) {
 	if sum.Created != 0 || sum.Failed != 0 {
 		t.Errorf("second summary = %+v (an unchanged mapping must not be recreated)", sum)
 	}
-	if fake.calls != before {
-		t.Errorf("gateway was contacted again (%d -> %d) for an unchanged rule", before, fake.calls)
+	if fake.mutations != before {
+		t.Errorf("gateway mapping was mutated again (%d -> %d) for an unchanged rule", before, fake.mutations)
 	}
 
 	// Disabling the rule tears the mapping down on the gateway.
@@ -522,5 +525,65 @@ func TestCandidatesSkipsIncapablePreferredGateway(t *testing.T) {
 	}
 	if providerKey(tcpCandidates[0].Info) != m.preferred {
 		t.Errorf("tcp candidates must lead with the preferred gateway")
+	}
+}
+
+// A gateway that lost its mappings (miniupnpd restart, firewall reload, reboot
+// without lease persistence) must be repaired by the next reconcile: the stale
+// "active" record must not silence the pass, and a manual sync must actually
+// re-apply instead of reporting success.
+func TestReconcileRepairsGatewayLostMappings(t *testing.T) {
+	provider, fake := newFakeIGDProvider(t)
+	m, st := newMapperForTest(t)
+	m.mu.Lock()
+	m.providers = []proto.DiscoveredGateway{{Info: provider.Info(), Provider: provider}}
+	m.preferred = providerKey(provider.Info())
+	m.mu.Unlock()
+
+	ruleID, err := st.CreateRule(&model.Rule{Host: "192.168.1.20", Port: 8080, Protocol: model.ProtoTCP, Enabled: true})
+	if err != nil {
+		t.Fatalf("CreateRule: %v", err)
+	}
+	rule, err := st.GetRule(ruleID)
+	if err != nil {
+		t.Fatalf("GetRule: %v", err)
+	}
+	if _, err := m.ApplyRule(context.Background(), *rule); err != nil {
+		t.Fatalf("ApplyRule: %v", err)
+	}
+	fake.mu.Lock()
+	_, ok := fake.mappings["TCP/8080"]
+	fake.mu.Unlock()
+	if !ok {
+		t.Fatalf("mapping missing on gateway after apply: %v", fake.mappings)
+	}
+
+	// The gateway loses its state while the local record keeps claiming an
+	// active lease for hours to come.
+	fake.mu.Lock()
+	fake.mappings = map[string]string{}
+	fake.mu.Unlock()
+
+	sum, err := m.Reconcile(context.Background())
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if sum.Created != 1 {
+		t.Errorf("summary = %s, want the lost mapping re-created", sum)
+	}
+	fake.mu.Lock()
+	_, ok = fake.mappings["TCP/8080"]
+	fake.mu.Unlock()
+	if !ok {
+		t.Errorf("mapping was not re-applied: %v", fake.mappings)
+	}
+
+	// With gateway and record back in sync the next pass must be a no-op again.
+	sum, err = m.Reconcile(context.Background())
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if sum.OK != 1 || sum.Created != 0 {
+		t.Errorf("second pass summary = %s, want a no-op", sum)
 	}
 }

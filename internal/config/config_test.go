@@ -14,8 +14,8 @@ func TestDefaultConfigIsValid(t *testing.T) {
 	if c.HTTP.Port != 8787 {
 		t.Errorf("default port = %d", c.HTTP.Port)
 	}
-	if len(c.Mapper.Protocols) != 4 || c.Mapper.Protocols[0] != ProtoIGD2 {
-		t.Errorf("default protocol order = %v (newest must come first)", c.Mapper.Protocols)
+	if len(c.Mapper.Protocols) != 4 || c.Mapper.Protocols[0] != ProtoPCP {
+		t.Errorf("default protocol order = %v (PCP must come first)", c.Mapper.Protocols)
 	}
 }
 

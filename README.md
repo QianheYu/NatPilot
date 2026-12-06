@@ -2,13 +2,13 @@
 
 **NAT 端口映射控制台 / NAT Port Mapping Control Plane**
 
-用一个二进制程序管理路由器的端口映射：支持 **UPnP IGD v2（首选）**、**PCP (RFC 6887)**、**UPnP IGD v1** 与 **NAT-PMP (RFC 6886)**，内建主机+端口管理列表、本机/网段端口扫描、策略化自动监控、SQLite 持久化、REST API、SSE 实时日志，以及一个现代化中台风格的 Web 控制台（已内嵌，无需单独部署前端）。
+用一个二进制程序管理路由器的端口映射：支持 **PCP (RFC 6887，首选)**、**UPnP IGD v2**、**UPnP IGD v1** 与 **NAT-PMP (RFC 6886)**，内建主机+端口管理列表、本机/网段端口扫描、策略化自动监控、SQLite 持久化、REST API、SSE 实时日志，以及一个现代化中台风格的 Web 控制台（已内嵌，无需单独部署前端）。
 
 ```
 ┌────────────┐   CLI / REST / Web UI (Vue3 SPA, embedded)
 │  NatPilot  │◄──────────────────────────────────────────► 用户
 │            │
-│  映射引擎   │  IGD v2 → IGD v1 → PCP → NAT-PMP  (自动降级)
+│  映射引擎   │  PCP → IGD v2 → NAT-PMP → IGD v1  (自动降级)
 │  扫描器     ├───────────────►  路由器 / NAT 网关
 │  策略引擎   │
 └─────┬──────┘
@@ -54,8 +54,8 @@
 
 | 协议 | 说明 | 默认优先级 |
 | --- | --- | --- |
-| **UPnP IGD v2** | `WANIPConnection:2`，支持 `AddAnyPortMapping`（让网关自动分配可用外部端口）与租约 | 1（首选） |
-| **PCP** (RFC 6887) | 完整的端口控制协议，MAP/ANNOUNCE，显式租约与删除 | 2 |
+| **PCP** (RFC 6887) | 完整的端口控制协议，MAP/ANNOUNCE，显式租约与删除 | 1（首选） |
+| **UPnP IGD v2** | `WANIPConnection:2`，支持 `AddAnyPortMapping`（让网关自动分配可用外部端口）与租约 | 2 |
 | **UPnP IGD v1** | 传统 `WANIPConnection:1` / `WANPPPConnection:1`，兼容老路由器 | 3 |
 | **NAT-PMP** (RFC 6886) | 兼容性最好，仅 TCP/UDP 单端口映射 | 4 |
 
@@ -83,6 +83,9 @@
 ### 4. 扩展的自有功能（需求 12）
 
 - **网关管理**：多网关发现、首选网关、按能力回退、枚举网关上的既有映射（含其它程序创建的）。
+- **网关状态核对**：同步/应用规则时枚举 IGD 网关上的真实映射并与本地记录比对，网关侧丢失
+  （miniupnpd 重启、防火墙 reload 等清空状态而 NatPilot 容器未重启）的规则**立即重发**，
+  不再等到租约续期；手动「同步映射」「应用」同样先核对。PCP/NAT-PMP 不可枚举，记录仍按租约逻辑处理。
 - **策略引擎**：按端口范围/排除项/协议/目标类型匹配，命中后自动「添加 / 忽略 / 观察 / 删除」并打标签 → 自动监控的基础。
 - **计划任务**：5 段 cron，可定时执行「扫描 / 同步映射 / 清理失效映射 / 网关探测」。
 - **冲突检测**：多条启用规则请求同一外部端口时标记冲突并跳过，绝不覆盖已有映射。
@@ -602,7 +605,7 @@ scanner:
 mapper:
   enabled: true
   dry_run: false                 # 演练模式
-  protocols: [igd2, igd1, pcp, natpmp]
+  protocols: [pcp, igd2, natpmp, igd1]
   default_lease_seconds: 86400
   max_lease_seconds: 604800      # 租约上限，超过会被夹紧到该值
   default_protocol: tcp          # 规则未写协议时的默认值（tcp/udp）
@@ -744,7 +747,7 @@ natpilot gateway list           # 看协议/能力
 
 下发阶段（每条规则独立尝试）
   默认顺序（能力优先，能力不足才降级）：
-      IGD v2 (AddAnyPortMapping + 租约) → PCP → NAT-PMP → IGD v1
+      PCP (显式租约) → IGD v2 (AddAnyPortMapping + 租约) → NAT-PMP → IGD v1
   规则可用 gateway 字段固定到某一个网关；固定后只向该网关下发，
   找不到即报错，不会回落到其它网关
      成功 → 记录 provider / 外部 IP / 外部端口 / 租约

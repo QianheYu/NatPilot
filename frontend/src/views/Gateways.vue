@@ -21,9 +21,9 @@ const showMappings = ref(false)
 const busy = reactive({})
 
 const protocolLabels = {
-  igd2: 'UPnP IGD v2（首选）',
+  igd2: 'UPnP IGD v2',
   igd1: 'UPnP IGD v1（兼容）',
-  pcp: 'PCP RFC 6887',
+  pcp: 'PCP RFC 6887（首选）',
   natpmp: 'NAT-PMP RFC 6886',
 }
 
@@ -209,11 +209,11 @@ onMounted(load)
             <div class="small dim" style="margin-top: 4px">
               {{
                 id === 'igd2'
-                  ? '支持 AddAnyPortMapping 与租约，优先使用；可让网关自动分配可用外部端口。'
+                  ? '支持 AddAnyPortMapping 与租约；可让网关自动分配可用外部端口。'
                   : id === 'igd1'
                   ? '传统 WANIPConnection / WANPPPConnection，兼容老路由器。'
                   : id === 'pcp'
-                  ? 'RFC 6887，最新且语义最完整的端口控制协议，支持显式租约与删除。'
+                  ? 'RFC 6887，语义最完整的端口控制协议，支持显式租约与删除；默认首选。'
                   : 'RFC 6886，兼容性最好；仅支持 TCP/UDP 单端口映射。'
               }}
             </div>
@@ -227,7 +227,7 @@ onMounted(load)
             NatPilot 会按“协议优先级”从上到下依次尝试，只有成功的映射才会写入记录；
             首选网关失败时会自动回退到其它可用网关与协议。
           </p>
-          <p>新协议（IGD v2 / PCP）优先用于分配端口与租约；旧协议（IGD v1 / NAT-PMP）作为兼容层提供服务。</p>
+          <p>PCP / IGD v2 优先用于分配端口与租约；旧协议（IGD v1 / NAT-PMP）作为兼容层提供服务。</p>
           <p style="margin: 0">
             端口冲突处理策略为 <b>{{ 'skip' }}</b>：当两条启用的规则请求同一个外部端口时，后一条会被标记为冲突而不会覆盖先前的映射。
           </p>

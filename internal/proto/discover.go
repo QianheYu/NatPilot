@@ -15,7 +15,7 @@ import (
 
 // DiscoverOptions tunes gateway discovery and probing.
 type DiscoverOptions struct {
-	Protocols []string      // preference order, newest first
+	Protocols []string      // preference order (default: PCP, IGD v2, NAT-PMP, IGD v1)
 	Timeout   time.Duration // SSDP window (default 4s)
 	// CandidateTimeout bounds a single PCP/NAT-PMP probe (default 900ms).
 	// Probes run in parallel, so this also bounds the whole UDP probe phase.
@@ -41,7 +41,7 @@ const maxCandidates = 8
 const defaultProbeTimeout = 900 * time.Millisecond
 
 // Discover finds every usable NAT gateway/control point on the network and
-// returns them ordered by protocol preference (IGD v2, IGD v1, PCP, NAT-PMP).
+// returns them ordered by protocol preference (PCP, IGD v2, NAT-PMP, IGD v1).
 //
 // The SSDP search and every UDP probe run concurrently. Probing candidates
 // sequentially used to make discovery take one full timeout per dead address,
@@ -55,7 +55,7 @@ func Discover(ctx context.Context, opts DiscoverOptions) ([]DiscoveredGateway, e
 		opts.CandidateTimeout = defaultProbeTimeout
 	}
 	if len(opts.Protocols) == 0 {
-		opts.Protocols = []string{KindIGD2, KindIGD1, KindPCP, KindNATPMP}
+		opts.Protocols = []string{KindPCP, KindIGD2, KindNATPMP, KindIGD1}
 	}
 	want := map[string]bool{}
 	for _, p := range opts.Protocols {

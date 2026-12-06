@@ -204,9 +204,9 @@ func Default() *Config {
 	}
 	c.Mapper = Mapper{
 		Enabled: true,
-		// 能力优先: IGD v2(AddAnyPortMapping/租约) > PCP(显式生命周期) >
+		// PCP 优先(显式生命周期, 语义最完整) > IGD v2(AddAnyPortMapping/租约) >
 		// NAT-PMP(简单) > IGD v1(最老的兼容协议)。降级顺序与功能完整度一致。
-		Protocols:        []string{ProtoIGD2, ProtoPCP, ProtoNATPMP, ProtoIGD1},
+		Protocols:        []string{ProtoPCP, ProtoIGD2, ProtoNATPMP, ProtoIGD1},
 		DiscoverInterval: 300,
 		RenewBefore:      120,
 		DefaultLease:     86400,

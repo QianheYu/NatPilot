@@ -225,13 +225,53 @@ var upnpHints = map[string]string{
 	"709": "；网关没有收到内网侧的探测包（NoPacketSent），请确认目标 IPv6 主机在线、本地防火墙放行，并检查该地址是否属于本网关的 LAN",
 }
 
+// pinholeHintOverrides replaces the generic hint for codes whose meaning
+// differs between WANIPConnection (IPv4 port mappings) and WANIPv6FirewallControl
+// (IPv6 pinholes) actions. 606 is the notable case: for pinholes, miniupnpd and
+// spec-conforming IGDv2 firmwares hard-require InternalClient to equal the
+// control point's own IPv6 source address (and InternalPort >= 1024) — a check
+// that is NOT gated by secure mode and cannot be relaxed in the gateway config.
+var pinholeHintOverrides = map[string]string{
+	"606": "；网关拒绝了该 IPv6 pinhole。与 IPv4 端口映射不同，此授权不受 secure mode 控制、无法在网关配置里放开：" +
+		"IGD2/miniupnpd 固件强制要求 pinhole 的 InternalClient 等于发起请求的控制点 IPv6 源地址" +
+		"（为其它设备开洞一律被拒），且 InternalPort 必须 ≥ 1024；" +
+		"NatPilot 经 IPv4 地址连接网关时没有 IPv6 源地址，任何 pinhole 都会被拒绝。" +
+		"建议：把 NatPilot 部署到目标主机上由它自己发起，" +
+		"或在路由器防火墙中直接添加 wan→lan 放行规则（IPv6 没有 NAT，无需端口映射）",
+}
+
+// isPinholeAction reports whether the SOAP action belongs to the
+// WANIPv6FirewallControl service rather than WANIPConnection. The two services
+// share error codes with different meanings (notably 606), so hints must know
+// which one produced the fault.
+func isPinholeAction(action string) bool {
+	switch action {
+	case "AddPinhole", "UpdatePinhole", "DeletePinhole", "GetPinhole",
+		"GetOutboundPinholeTimeout", "CheckPinholeWorking", "GetPinholePackets":
+		return true
+	}
+	return false
+}
+
 // Error renders the fault. The raw code stays first so logs remain greppable.
 func (e *UPnPError) Error() string {
 	msg := fmt.Sprintf("upnp error %s: %s", e.Code, e.Description)
-	if hint, ok := upnpHints[e.Code]; ok {
+	if hint, ok := e.hint(); ok {
 		msg += hint
 	}
 	return msg
+}
+
+// hint returns the operator-facing explanation for this fault, keyed by the
+// action that produced it so a shared code can get a service-specific hint.
+func (e *UPnPError) hint() (string, bool) {
+	if isPinholeAction(e.Action) {
+		if hint, ok := pinholeHintOverrides[e.Code]; ok {
+			return hint, true
+		}
+	}
+	hint, ok := upnpHints[e.Code]
+	return hint, ok
 }
 
 // upnpError turns a SOAP fault into an error with an actionable hint for the codes
@@ -418,7 +458,19 @@ func (c *IGDClient) ListMappings(ctx context.Context) ([]Mapping, error) {
 		})
 		if err != nil {
 			if i == 0 {
-				return nil, ErrNotSupported
+				// An empty mapping table is a normal answer: miniupnpd already
+				// reports SpecifiedArrayIndexInvalid (713, some firmwares 714)
+				// for index 0 when there is nothing to list. Only a gateway
+				// that rejects the action itself cannot enumerate.
+				if code, ok := UPnPErrorCode(err); ok {
+					switch code {
+					case "713", "714":
+						return out, nil
+					case "401":
+						return nil, ErrNotSupported
+					}
+				}
+				return nil, err
 			}
 			break
 		}

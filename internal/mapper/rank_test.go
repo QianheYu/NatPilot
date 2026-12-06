@@ -2,9 +2,10 @@ package mapper
 
 import "testing"
 
-// TestProtocolRank checks the downgrade order: newest/most capable first.
+// TestProtocolRank checks the downgrade order: configured preference first
+// (PCP > IGD v2 > NAT-PMP > IGD v1).
 func TestProtocolRank(t *testing.T) {
-	order := []string{"igd2", "pcp", "natpmp", "igd1", "upnp", "unknown"}
+	order := []string{"pcp", "igd2", "natpmp", "igd1", "upnp", "unknown"}
 	prev := -1
 	for _, kind := range order {
 		r := protocolRank(kind)

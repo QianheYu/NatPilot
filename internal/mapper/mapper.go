@@ -194,6 +194,15 @@ func providerKey(info proto.GatewayInfo) string {
 	return fmt.Sprintf("%s|%s|%d", info.Kind, info.Address, info.Port)
 }
 
+// mappingKey identifies one concrete gateway mapping for gateway-truth checks.
+// The IGD enumeration echoes back exactly what AddMapping sent, so the record
+// values compare equal to the enumerated ones.
+func mappingKey(protocol, internalHost string, internalPort, externalPort int) string {
+	return fmt.Sprintf("%s|%s|%d|%d",
+		strings.ToLower(strings.TrimSpace(protocol)),
+		strings.TrimSpace(internalHost), internalPort, externalPort)
+}
+
 // Discover refreshes the gateway list from the network and persists it.
 func (m *Mapper) Discover(ctx context.Context) ([]model.Gateway, error) {
 	m.mu.Lock()
@@ -437,14 +446,14 @@ func (m *Mapper) LastError() string {
 
 // candidates returns the providers that can carry the requested protocol, with
 // the preferred gateway first.
-// protocolRank orders gateway kinds by capability: newest/most capable first so a
-// downgrade only happens when the better protocols are unavailable.
-// igd2 (AddAnyPortMapping + leases) > pcp (explicit lifetime) > natpmp > igd1/upnp.
+// protocolRank orders gateway kinds so a downgrade only happens when the better
+// protocols are unavailable. Configured preference: PCP (explicit lifetime,
+// richest semantics) > igd2 (AddAnyPortMapping + leases) > natpmp > igd1/upnp.
 func protocolRank(kind string) int {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case proto.KindIGD2:
-		return 0
 	case proto.KindPCP:
+		return 0
+	case proto.KindIGD2:
 		return 1
 	case proto.KindNATPMP:
 		return 2
@@ -545,6 +554,11 @@ func (m *Mapper) Reconcile(ctx context.Context) (Summary, error) {
 	// Detect external port conflicts among enabled rules.
 	m.detectConflicts(rules)
 
+	// Compare the records against what the gateways actually list, so mappings
+	// lost on the gateway side are re-applied in this pass instead of at the
+	// next lease renewal.
+	m.verifyGatewayTruth(ctx, rules)
+
 	for i := range rules {
 		r := rules[i]
 		if ctx.Err() != nil {
@@ -590,6 +604,104 @@ func (m *Mapper) Reconcile(ctx context.Context) (Summary, error) {
 		m.ev.Changed()
 	}
 	return sum, nil
+}
+
+// verifyGatewayTruth repairs the desync between the local records and the
+// gateway: a miniupnpd restart, a firewall reload or a reboot without lease
+// persistence wipes the gateway's mappings while the records keep claiming an
+// active lease, so the previous trust-the-record reconcile silently did nothing
+// (and a manual sync had no effect either). Enabled rules whose IGD mapping no
+// longer shows up in the gateway's own enumeration get their record dropped, so
+// the ensureRule pass below re-applies them right away.
+//
+// Only IGD gateways can enumerate; records pointing at PCP/NAT-PMP gateways
+// keep the lease-based behaviour, and a gateway that fails to answer is skipped
+// for this pass instead of treated as "mapping lost".
+func (m *Mapper) verifyGatewayTruth(ctx context.Context, rules []model.Rule) {
+	need := false
+	for i := range rules {
+		if rec, ok := m.record(rules[i].ID); ok && rec.Status == model.MapStatusActive && isIPv4MappingRecord(rec) {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return
+	}
+	m.dropGatewayLostRecords(rules, m.enumerateGatewayMappings(ctx))
+}
+
+// enumerateGatewayMappings lists the mappings of every IGD gateway the mapper
+// currently holds, keyed by provider key. Gateways whose protocol cannot
+// enumerate (PCP/NAT-PMP) and gateways that fail to answer are left out, which
+// disables verification for the records that point at them.
+func (m *Mapper) enumerateGatewayMappings(ctx context.Context) map[string]map[string]bool {
+	m.mu.RLock()
+	provs := make([]proto.DiscoveredGateway, len(m.providers))
+	copy(provs, m.providers)
+	m.mu.RUnlock()
+
+	out := map[string]map[string]bool{}
+	for _, d := range provs {
+		switch d.Info.Kind {
+		case proto.KindIGD2, proto.KindIGD1, "upnp":
+		default:
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		list, err := d.Provider.ListMappings(cctx)
+		cancel()
+		if err != nil {
+			logging.Debug("mapper", "gateway mapping enumeration failed",
+				"gateway", d.Info.Kind, "address", d.Info.Address, "error", err.Error())
+			continue
+		}
+		set := make(map[string]bool, len(list))
+		for _, mp := range list {
+			set[mappingKey(mp.Protocol, mp.InternalHost, mp.InternalPort, mp.ExternalPort)] = true
+		}
+		out[providerKey(d.Info)] = set
+	}
+	return out
+}
+
+// dropGatewayLostRecords forgets the in-memory records whose mapping the
+// gateway no longer lists, so ensureRule re-applies them. Only enabled rules
+// are passed in: disabled rules need their records for teardown.
+func (m *Mapper) dropGatewayLostRecords(rules []model.Rule, truth map[string]map[string]bool) {
+	if len(truth) == 0 {
+		return
+	}
+	for i := range rules {
+		rec, ok := m.record(rules[i].ID)
+		if !ok || rec.Status != model.MapStatusActive || !isIPv4MappingRecord(rec) {
+			continue
+		}
+		set, verifiable := truth[rec.ProviderName]
+		if !verifiable {
+			continue
+		}
+		if set[mappingKey(rec.Protocol, rec.InternalHost, rec.InternalPort, rec.ExternalPort)] {
+			continue
+		}
+		logging.Info("mapper", "gateway lost a mapping, forcing re-apply",
+			"rule", rules[i].ID, "external_port", rec.ExternalPort, "internal", rec.InternalHost)
+		m.delRecord(rules[i].ID)
+	}
+}
+
+// isIPv4MappingRecord reports whether the record describes a plain IPv4 NAT
+// mapping that an IGD gateway can list back. IPv6 mechanism records (pinhole,
+// PCP MAP) share the mappings table but cannot be verified through the IPv4
+// enumeration, so they must never be judged "lost" by it.
+func isIPv4MappingRecord(rec model.MappingRecord) bool {
+	if _, ok := pinholeIDFromDescription(rec.Description); ok {
+		return false
+	}
+	if _, ok := pcpExtPortFromRecord(rec); ok {
+		return false
+	}
+	return true
 }
 
 // Summary aggregates a reconcile pass.
@@ -1078,6 +1190,13 @@ func (m *Mapper) ApplyRule(ctx context.Context, rule model.Rule) (Summary, error
 	m.mu.RUnlock()
 	if !hasProvider {
 		m.ensureProviders()
+	}
+	// "Apply" means the user explicitly wants this mapping on the gateway now:
+	// when the record claims an active lease, verify the gateway still holds it
+	// instead of silently doing nothing (a miniupnpd restart or firewall reload
+	// wipes mappings without touching the local database).
+	if rec, ok := m.record(rule.ID); ok && rec.Status == model.MapStatusActive && isIPv4MappingRecord(rec) {
+		m.dropGatewayLostRecords([]model.Rule{rule}, m.enumerateGatewayMappings(ctx))
 	}
 	res := m.ensureRule(ctx, &rule)
 	sum := Summary{Changed: 1}

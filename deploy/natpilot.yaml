@@ -46,8 +46,9 @@ scanner:
 mapper:
   enabled: true
   dry_run: false                # true = record only, never touch the gateway
-  # Protocol preference, newest first; legacy protocols act as fallback.
-  protocols: [igd2, igd1, pcp, natpmp]
+  # Protocol preference: PCP first (explicit lifetime), then IGD v2;
+  # legacy protocols act as fallback.
+  protocols: [pcp, igd2, natpmp, igd1]
   discover_interval_seconds: 300
   reconcile_interval_seconds: 60
   renew_seconds_before_expiry: 120
