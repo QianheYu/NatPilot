@@ -34,8 +34,9 @@ type DiscoveredGateway struct {
 
 // maxCandidates bounds the number of PCP/NAT-PMP probes. Each probe is cheap
 // (a single UDP round trip) but they must not multiply on a machine with many
-// virtual adapters.
-const maxCandidates = 8
+// virtual adapters. Router-hosted deployments (NatPilot on OpenWrt) carry many
+// VPN overlay subnets, so the cap leaves headroom for the own-address candidate.
+const maxCandidates = 12
 
 // defaultProbeTimeout is the per-candidate budget for a discovery probe.
 const defaultProbeTimeout = 900 * time.Millisecond
@@ -243,13 +244,19 @@ func ProbeNATPMPServers(ctx context.Context, candidates []string, timeout time.D
 // skipped: no NAT device ever lives there, and every extra candidate used to
 // cost a full timeout.
 func CandidateServers() []string {
-	out := []string{}
-	if gw := netutil.RouteGateway(); gw != "" {
-		out = append(out, gw)
-	}
+	gw := netutil.RouteGateway()
 	ifaces, err := netutil.Interfaces()
 	if err != nil {
-		return dedupe(out)
+		return dedupe([]string{gw})
+	}
+	return candidateServers(gw, ifaces)
+}
+
+// candidateServers is the testable core of CandidateServers.
+func candidateServers(defaultGW string, ifaces []netutil.Iface) []string {
+	out := []string{}
+	if defaultGW != "" {
+		out = append(out, defaultGW)
 	}
 	for _, i := range ifaces {
 		if i.Loopback || !i.Up || i.Gateway == "" {
@@ -268,8 +275,10 @@ func CandidateServers() []string {
 			continue
 		}
 		ones, _ := ipnet.Mask.Size()
-		if ones < 22 {
-			// A /8 or /16 subnet gives no useful hint about where the router is.
+		if ones < 22 || ones > 30 {
+			// A /8 or /16 subnet gives no useful hint about where the router is,
+			// and a /31+/32 point-to-point link (PPPoE, TUN) has no LAN
+			// neighbours to probe.
 			continue
 		}
 		base := ip.Mask(ipnet.Mask).To4()
@@ -278,7 +287,12 @@ func CandidateServers() []string {
 		}
 		for _, last := range []byte{1, 254} {
 			s := net.IPv4(base[0], base[1], base[2], last).String()
-			if s == i.IP || !usableCandidate(s) {
+			// The interface's own address is deliberately NOT skipped: when
+			// NatPilot itself runs on the gateway (direct install or
+			// host-network Docker on an OpenWrt router) the own ".1" IS the
+			// PCP/NAT-PMP server and the only candidate that can find it. On a
+			// normal host the self-probe just fails in parallel with the rest.
+			if !usableCandidate(s) {
 				continue
 			}
 			out = append(out, s)

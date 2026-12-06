@@ -111,7 +111,7 @@
   | 位置 | 改动 |
   | --- | --- |
   | `internal/proto/discover.go` | SSDP 与 UDP 探测并发；候选**并行**（信号量 8）；整体受 `ctx` 约束；每候选 `CandidateTimeout`（默认 900ms） |
-  | `internal/proto/discover.go` | `CandidateServers()` 重写：默认网关 → 各网卡的网关 → 私网 `/22` 及更细子网的 `.1/.254`；剔除回环/链路本地/`198.18.0.0/15`（RFC2544，Clash/Surge 的 TUN 池）；候选上限 8 |
+  | `internal/proto/discover.go` | `CandidateServers()` 重写：默认网关 → 各网卡的网关 → 私网 `/22`–`/30` 子网的 `.1/.254`（**含网卡自身地址**——NatPilot 部署在网关本机（直装或 hostnet Docker）时这是发现 PCP/NAT-PMP 的唯一途径；`/31+` 点对点链路不生成候选）；剔除回环/链路本地/`198.18.0.0/15`（RFC2544，Clash/Surge 的 TUN 池）；候选上限 12 |
   | `internal/proto/pcp.go`、`natpmp.go` | 重传不再延长绝对 deadline；剩余时间不足 20ms 直接放弃 |
   | `internal/proto/discover.go` | 失败才 `Close()` provider（原来成功也关） |
 

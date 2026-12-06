@@ -400,6 +400,16 @@ func (c *PCPClient) AddMapping(ctx context.Context, m Mapping) (Result, error) {
 	if lifetime == 0 {
 		lifetime = 7200
 	}
+	// PCP has no internal-address field for IPv4: the gateway takes the
+	// request's source address as the mapping's internal host, and the
+	// THIRD_PARTY extension is neither negotiated nor implemented here. A rule
+	// for any other IPv4 host cannot be expressed over PCP — refuse instead of
+	// silently mapping this host's address; the mapper falls back to an IGD
+	// gateway, whose InternalClient supports arbitrary hosts.
+	if req := strings.TrimSpace(strings.Trim(strings.TrimSpace(m.InternalHost), "[]")); !isIPv6Address(req) &&
+		req != "" && req != "0.0.0.0" && req != c.localIP {
+		return Result{}, fmt.Errorf("pcp: cannot map internal host %s: PCP maps the requester's own address only (no THIRD_PARTY support); an IGD gateway is required for other hosts", req)
+	}
 	internalAddr, isV6 := c.clientAddrFor(m.InternalHost)
 	pkt := c.buildMapPacketFor(lifetime, proto, m.InternalPort, m.ExternalPort, internalAddr, m.ExternalIP)
 	reply, err := c.exchangeFrom(ctx, pkt, internalAddr)

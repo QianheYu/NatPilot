@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -148,6 +149,13 @@ func (c *NATPMPClient) AddMapping(ctx context.Context, m Mapping) (Result, error
 	lifetime := uint32(m.LeaseSeconds)
 	if lifetime == 0 {
 		lifetime = 3600
+	}
+	// NAT-PMP carries no internal-address field at all: the gateway maps the
+	// request's source address. A rule for another host cannot be expressed —
+	// refuse instead of silently mapping this host's address; the mapper falls
+	// back to an IGD gateway, whose InternalClient supports arbitrary hosts.
+	if req := strings.TrimSpace(m.InternalHost); req != "" && req != "0.0.0.0" && req != c.localIP {
+		return Result{}, fmt.Errorf("natpmp: cannot map internal host %s: NAT-PMP maps the requester's own address only; an IGD gateway is required for other hosts", req)
 	}
 	reply, err := c.request(ctx, opcode, m.InternalPort, m.ExternalPort, lifetime)
 	if err != nil {
